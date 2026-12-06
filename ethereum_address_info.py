@@ -35,17 +35,20 @@ import os
 import random
 import re
 import signal
+import tempfile
 import threading
 import time
+import traceback
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from datetime import timezone
 from pathlib import Path
 from types import FrameType
 from typing import Any, Iterator, Mapping, Optional, Sequence, TextIO, TypedDict, cast
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -80,6 +83,7 @@ RETRYABLE_API_MARKERS = (
     "temporarily unavailable",
     "service unavailable",
     "please try again",
+    "too many requests",
     "busy",
     "throttle",
 )
@@ -206,6 +210,31 @@ class AtomicOutput:
         self._finished = True
 
 
+class StopEvent(threading.Event):
+    """Cooperative shutdown; signal handlers must not acquire event locks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._signal_received = False
+
+    def request_signal_stop(self) -> None:
+        # Called from the main-thread signal handler; no locks or logging.
+        self._signal_received = True
+
+    def is_set(self) -> bool:
+        return self._signal_received or super().is_set()
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = 0.25 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if super().wait(min(remaining, 0.25)):
+                return True
+        return self.is_set()
+
+
 class TokenBucketRateLimiter:
     """
     Thread-safe global token bucket.
@@ -249,7 +278,7 @@ class TokenBucketRateLimiter:
         Tokens are drained so that a 429 followed by cooldown does not
         immediately produce a burst.
         """
-        if delay <= 0:
+        if not math.isfinite(delay) or delay <= 0:
             return
 
         with self._lock:
@@ -300,8 +329,10 @@ class TokenBucketRateLimiter:
                     delay = (1.0 - self._tokens) / self._rate
 
             # A speculative page may be canceled independently of the client.
-            # Poll briefly only for that case; serial requests keep an exact wait.
-            if stop_event.wait(min(delay, 0.25) if cancel_event is not None else delay):
+            # Poll briefly for the independent cancellation scope; cap the
+            # underlying wait to avoid platform-specific timeout overflows.
+            interval = min(delay, 0.25 if cancel_event is not None else threading.TIMEOUT_MAX)
+            if stop_event.wait(interval):
                 raise KeyboardInterrupt
 
 
@@ -378,12 +409,6 @@ class CircuitBreaker:
                     probe=True,
                 )
 
-            if self._probe_owner == owner:
-                return CircuitLease(
-                    generation=self._generation,
-                    probe=True,
-                )
-
             raise EtherscanCircuitOpenError(
                 "Circuit breaker half-open probe in progress"
             )
@@ -428,6 +453,14 @@ class CircuitBreaker:
                 self._opened_at = time.monotonic()
                 self._generation += 1
 
+    def abandon(self, lease: CircuitLease) -> None:
+        """Release an unfinished half-open probe without counting a failure."""
+        with self._lock:
+            if lease.probe and lease.generation == self._generation:
+                self._probe_owner = None
+                # Invalidate the abandoned lease before granting another probe.
+                self._generation += 1
+
     def state(self) -> str:
         with self._lock:
             if self._opened_at is None:
@@ -443,7 +476,7 @@ class CircuitBreaker:
 
 @dataclass(frozen=True, slots=True)
 class EtherscanConfig:
-    api_key: str
+    api_key: str = field(repr=False)
     address: str
 
     chain_id: int = 1
@@ -471,7 +504,7 @@ class EtherscanConfig:
 
     user_agent: str = "etherscan-v2-client/5.0"
 
-    proxies: Optional[Mapping[str, str]] = None
+    proxies: Optional[Mapping[str, str]] = field(default=None, repr=False)
     trust_env: bool = True
 
     def validate(self) -> None:
@@ -499,7 +532,7 @@ class EtherscanConfig:
                 "base_url must use HTTP or HTTPS"
             )
 
-        if not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise EtherscanValidationError(
                 "base_url must have a hostname and no credentials or fragment"
             )
@@ -513,6 +546,8 @@ class EtherscanConfig:
             or not self.user_agent.strip()
             or "\r" in self.user_agent
             or "\n" in self.user_agent
+            or self.user_agent[0].isspace()
+            or any(ord(char) > 255 for char in self.user_agent)
         ):
             raise EtherscanValidationError("user_agent must be a nonempty HTTP header value")
 
@@ -526,7 +561,11 @@ class EtherscanConfig:
             "circuit_breaker_recovery_sec": self.circuit_breaker_recovery_sec,
         }
         for name, value in finite_fields.items():
-            if not math.isfinite(value):
+            try:
+                valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            except (TypeError, OverflowError, ValueError):
+                valid = False
+            if not valid:
                 raise EtherscanValidationError(
                     f"{name} must be finite"
                 )
@@ -598,7 +637,7 @@ class EtherscanClient:
 
         self.config = config
 
-        self._stop_event = threading.Event()
+        self._stop_event = StopEvent()
 
         self._rate_limiter = TokenBucketRateLimiter(
             config.rate_limit_per_sec,
@@ -618,6 +657,7 @@ class EtherscanClient:
         self._state_lock = threading.Lock()
 
         self._closed = False
+        self._active_requests = 0
 
         self._stats = ClientStats()
         self._stats_lock = threading.Lock()
@@ -634,25 +674,34 @@ class EtherscanClient:
         self.close()
 
     def close(self) -> None:
+        # Do not close a Session while another thread is using it. The last
+        # active request releases any remaining sessions on its way out.
         with self._state_lock:
             if self._closed:
                 return
-
             self._closed = True
             self._stop_event.set()
+            if self._active_requests:
+                return
+            sessions = self._detach_sessions()
+        self._close_sessions(sessions)
 
+    def _detach_sessions(self, owned: Optional[set[Session]] = None) -> list[Session]:
         with self._sessions_lock:
-            sessions = self._sessions
-            self._sessions = []
+            if owned is None:
+                sessions, self._sessions = self._sessions, []
+            else:
+                sessions = [session for session in self._sessions if session in owned]
+                self._sessions = [session for session in self._sessions if session not in owned]
+            return sessions
 
+    @staticmethod
+    def _close_sessions(sessions: Sequence[Session]) -> None:
         for session in sessions:
             try:
                 session.close()
             except Exception:
-                LOGGER.debug(
-                    "Failed to close requests.Session",
-                    exc_info=True,
-                )
+                LOGGER.debug("Failed to close requests.Session", exc_info=True)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -706,10 +755,8 @@ class EtherscanClient:
 
         session.trust_env = self.config.trust_env
 
-        pool_size = max(
-            1,
-            self.config.max_workers,
-        )
+        # A session belongs to one worker and never handles concurrent calls.
+        pool_size = 1
 
         adapter = HTTPAdapter(
             max_retries=0,
@@ -751,17 +798,39 @@ class EtherscanClient:
         self,
         params: Mapping[str, Any],
     ) -> Any:
-        self._ensure_open()
+        with self._state_lock:
+            if self._closed:
+                raise EtherscanError("Client is closed")
+            self._active_requests += 1
+        try:
+            if self._interrupted():
+                raise KeyboardInterrupt
+            lease = self._circuit_breaker.before_operation()
+            try:
+                return self._request_with_lease(params, lease)
+            finally:
+                # Cancellation or any unexpected exception must not strand the
+                # sole half-open probe. Completed leases are already invalidated.
+                self._circuit_breaker.abandon(lease)
+        finally:
+            with self._state_lock:
+                self._active_requests -= 1
+                sessions = (
+                    self._detach_sessions()
+                    if self._closed and not self._active_requests else []
+                )
+            self._close_sessions(sessions)
 
-        lease = self._circuit_breaker.before_operation()
-
+    def _request_with_lease(
+        self, params: Mapping[str, Any], lease: CircuitLease
+    ) -> Any:
         query = {
             "apikey": self.config.api_key,
             "chainid": str(self.config.chain_id),
             **{
                 key: str(value)
                 for key, value in params.items()
-                if value is not None
+                if value is not None and key not in {"apikey", "chainid"}
             },
         }
 
@@ -834,7 +903,7 @@ class EtherscanClient:
                 if retryable:
                     raise EtherscanRequestError(
                         "Retryable Etherscan response: "
-                        f"{payload.get('result')!r}"
+                        f"{payload.get('message')!r}: {payload.get('result')!r}"
                     )
 
                 if self._interrupted():
@@ -890,6 +959,10 @@ class EtherscanClient:
                     exc,
                 )
 
+                # Release the HTTP response before sleeping for the retry.
+                if response is not None:
+                    response.close()
+                    response = None
                 self._wait(delay)
 
             finally:
@@ -906,11 +979,14 @@ class EtherscanClient:
             f"Request failed after "
             f"{self.config.retries} attempts: "
             f"{self._redact(str(last_error))}"
-        ) from last_error
+        ) from None  # The underlying requests exception may contain the API key.
 
     def _redact(self, message: str) -> str:
         """Avoid exposing API keys in HTTP/network errors and logs."""
-        return message.replace(self.config.api_key, "***")
+        key = self.config.api_key
+        for secret in sorted({key, quote(key, safe=""), quote_plus(key, safe="")}, key=len, reverse=True):
+            message = message.replace(secret, "***")
+        return message
 
     @staticmethod
     def _decode_response(
@@ -952,6 +1028,8 @@ class EtherscanClient:
         result = payload.get("result")
 
         if status == "1":
+            if "result" not in payload or result is None:
+                raise EtherscanRequestError("Successful API response is missing its result")
             return False, result
 
         combined = (
@@ -1012,11 +1090,13 @@ class EtherscanClient:
             # backoff suggestion. Do not cap it at max_backoff.
             return retry_after + random.uniform(0.0, jitter)
 
-        base = min(
-            self.config.backoff_factor
-            * (2 ** attempt),
-            self.config.max_backoff,
-        )
+        try:
+            base = min(
+                math.ldexp(self.config.backoff_factor, attempt),
+                self.config.max_backoff,
+            )
+        except OverflowError:
+            base = self.config.max_backoff if self.config.backoff_factor else 0.0
 
         jitter = min(
             max(0.05, base * 0.25),
@@ -1068,6 +1148,8 @@ class EtherscanClient:
             TypeError,
             ValueError,
             OverflowError,
+            OSError,
+            AttributeError,
         ):
             return None
 
@@ -1083,7 +1165,7 @@ class EtherscanClient:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            interval = min(remaining, 0.25) if cancel_event is not None else remaining
+            interval = min(remaining, 0.25) if cancel_event is not None else min(remaining, threading.TIMEOUT_MAX)
             if self._stop_event.wait(interval):
                 raise KeyboardInterrupt
 
@@ -1127,7 +1209,10 @@ class EtherscanClient:
         # Construct an exact scaled Decimal, independent of the caller's
         # decimal context precision (even for very large token balances).
         sign, digits, exponent = numeric.as_tuple()
-        return Decimal((sign, digits, exponent - decimals))
+        try:
+            return Decimal((sign, digits, exponent - decimals))
+        except (InvalidOperation, ValueError, OverflowError) as exc:
+            raise EtherscanResponseError(f"Invalid scaled numeric result: {value!r}") from exc
 
     def get_balance(
         self,
@@ -1152,6 +1237,8 @@ class EtherscanClient:
         decimals: int = 18,
         address: Optional[str] = None,
     ) -> Decimal:
+        if isinstance(decimals, bool) or not isinstance(decimals, int) or not 0 <= decimals <= 255:
+            raise EtherscanValidationError("decimals must be between 0 and 255")
         contract = normalize_address(
             contract_address,
             field="contract_address",
@@ -1186,7 +1273,7 @@ class EtherscanClient:
         address: Optional[str] = None,
         contract_address: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        if action not in ACCOUNT_ACTIONS:
+        if not isinstance(action, str) or action not in ACCOUNT_ACTIONS:
             raise EtherscanValidationError(
                 f"Unsupported account action: {action!r}"
             )
@@ -1271,6 +1358,9 @@ class EtherscanClient:
         address: Optional[str] = None,
         contract_address: Optional[str] = None,
     ) -> Iterator[dict[str, Any]]:
+        self._ensure_open()
+        if self._interrupted():
+            raise KeyboardInterrupt
         size = (
             page_size
             if page_size is not None
@@ -1290,7 +1380,7 @@ class EtherscanClient:
                 "max_pages must be >= 1 or None"
             )
 
-        if action not in ACCOUNT_ACTIONS:
+        if not isinstance(action, str) or action not in ACCOUNT_ACTIONS:
             raise EtherscanValidationError(
                 f"Unsupported account action: {action!r}"
             )
@@ -1413,7 +1503,10 @@ class EtherscanClient:
                 len(records),
             )
 
-            yield from records
+            for record in records:
+                if self._interrupted():
+                    raise KeyboardInterrupt
+                yield record
 
             if len(records) < page_size:
                 return
@@ -1464,6 +1557,8 @@ class EtherscanClient:
         completed: dict[int, Future[list[dict[str, Any]]]] = {}
         in_flight: dict[Future[list[dict[str, Any]]], int] = {}
         cancel_speculative = threading.Event()
+        worker_sessions: set[Session] = set()
+        worker_sessions_lock = threading.Lock()
 
         executor = ThreadPoolExecutor(
             max_workers=workers,
@@ -1494,6 +1589,10 @@ class EtherscanClient:
                 )
             finally:
                 self._thread_local.cancel_event = None
+                session = getattr(self._thread_local, "session", None)
+                if session is not None:
+                    with worker_sessions_lock:
+                        worker_sessions.add(session)
 
         def submit(page: int) -> None:
             future = executor.submit(fetch_page, page)
@@ -1504,11 +1603,14 @@ class EtherscanClient:
                 submit(next_submit)
                 next_submit += 1
 
+            if self._stop_event.is_set():
+                raise KeyboardInterrupt
+
             while in_flight or completed:
                 if self._stop_event.is_set():
                     raise KeyboardInterrupt
 
-                if in_flight:
+                if in_flight and next_emit not in completed:
                     done, _ = wait(
                         in_flight,
                         timeout=0.25,
@@ -1528,14 +1630,26 @@ class EtherscanClient:
                         "Fetched %s page %d (%d records)",
                         action, next_emit, len(records),
                     )
-                    yield from records
-                    if len(records) < page_size:
+                    terminal = len(records) < page_size
+                    if terminal:
+                        # Stop unused requests before yielding the final page;
+                        # the consumer may pause indefinitely between records.
+                        cancel_speculative.set()
+                        for pending in in_flight:
+                            pending.cancel()
+                    for record in records:
+                        if self._stop_event.is_set():
+                            raise KeyboardInterrupt
+                        yield record
+                    if terminal:
                         return
                     next_emit += 1
 
                 while len(in_flight) < workers and can_submit(next_submit):
                     submit(next_submit)
                     next_submit += 1
+            if self._stop_event.is_set():
+                raise KeyboardInterrupt
         finally:
             # Also interrupt backoff / limiter waits in speculative workers.
             # An already-running HTTP request may still require its timeout.
@@ -1545,6 +1659,7 @@ class EtherscanClient:
             for future in in_flight:
                 future.cancel()
             executor.shutdown(wait=True, cancel_futures=True)
+            self._close_sessions(self._detach_sessions(worker_sessions))
 
 
 def validate_address(
@@ -1602,7 +1717,7 @@ def validate_page_arguments(
             "end_block must be >= start_block"
         )
 
-    if sort not in {"asc", "desc"}:
+    if not isinstance(sort, str) or sort not in {"asc", "desc"}:
         raise EtherscanValidationError(
             "sort must be 'asc' or 'desc'"
         )
@@ -1683,7 +1798,10 @@ def build_proxy_mapping() -> Optional[dict[str, str]]:
     if not explicit:
         return None
 
-    parsed = urlparse(explicit)
+    try:
+        parsed = urlparse(explicit)
+    except ValueError as exc:
+        raise EtherscanValidationError("ETHERSCAN_PROXY is invalid") from exc
 
     if parsed.scheme not in {
         "http",
@@ -1735,10 +1853,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chain-id",
         type=int,
-        default=env_int(
-            "ETHERSCAN_CHAIN_ID",
-            1,
-        ),
+        default=os.getenv("ETHERSCAN_CHAIN_ID") or 1,
     )
 
     parser.add_argument(
@@ -1752,19 +1867,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--workers",
         type=int,
-        default=env_int(
-            "ETHERSCAN_WORKERS",
-            3,
-        ),
+        default=os.getenv("ETHERSCAN_WORKERS") or 3,
     )
 
     parser.add_argument(
         "--pagination-window",
         type=int,
-        default=env_int(
-            "ETHERSCAN_PAGINATION_WINDOW",
-            0,
-        ),
+        default=os.getenv("ETHERSCAN_PAGINATION_WINDOW") or 0,
         help=(
             "Maximum ordered page look-ahead; "
             "0 means max_workers"
@@ -1774,91 +1883,61 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rate",
         type=float,
-        default=env_float(
-            "ETHERSCAN_RATE",
-            3.0,
-        ),
+        default=os.getenv("ETHERSCAN_RATE") or 3.0,
     )
 
     parser.add_argument(
         "--burst",
         type=float,
-        default=env_float(
-            "ETHERSCAN_BURST",
-            1.0,
-        ),
+        default=os.getenv("ETHERSCAN_BURST") or 1.0,
     )
 
     parser.add_argument(
         "--retries",
         type=int,
-        default=env_int(
-            "ETHERSCAN_RETRIES",
-            5,
-        ),
+        default=os.getenv("ETHERSCAN_RETRIES") or 5,
     )
 
     parser.add_argument(
         "--backoff-factor",
         type=float,
-        default=env_float(
-            "ETHERSCAN_BACKOFF_FACTOR",
-            0.5,
-        ),
+        default=os.getenv("ETHERSCAN_BACKOFF_FACTOR") or 0.5,
     )
 
     parser.add_argument(
         "--max-backoff",
         type=float,
-        default=env_float(
-            "ETHERSCAN_MAX_BACKOFF",
-            30.0,
-        ),
+        default=os.getenv("ETHERSCAN_MAX_BACKOFF") or 30.0,
     )
 
     parser.add_argument(
         "--circuit-failures",
         type=int,
-        default=env_int(
-            "ETHERSCAN_CIRCUIT_FAILURES",
-            8,
-        ),
+        default=os.getenv("ETHERSCAN_CIRCUIT_FAILURES") or 8,
     )
 
     parser.add_argument(
         "--circuit-recovery",
         type=float,
-        default=env_float(
-            "ETHERSCAN_CIRCUIT_RECOVERY_SEC",
-            30.0,
-        ),
+        default=os.getenv("ETHERSCAN_CIRCUIT_RECOVERY_SEC") or 30.0,
     )
 
     parser.add_argument(
         "--connect-timeout",
         type=float,
-        default=env_float(
-            "ETHERSCAN_CONNECT_TIMEOUT",
-            5.0,
-        ),
+        default=os.getenv("ETHERSCAN_CONNECT_TIMEOUT") or 5.0,
     )
 
     parser.add_argument(
         "--read-timeout",
         type=float,
-        default=env_float(
-            "ETHERSCAN_READ_TIMEOUT",
-            30.0,
-        ),
+        default=os.getenv("ETHERSCAN_READ_TIMEOUT") or 30.0,
     )
 
     parser.add_argument(
         "--page-size",
         type=int,
-        default=env_int(
-            "ETHERSCAN_PAGE_SIZE",
-            1000,
-        ),
+        default=os.getenv("ETHERSCAN_PAGE_SIZE") or 1000,
     )
 
     parser.add_argument(
@@ -1915,10 +1994,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--token-decimals",
         type=int,
-        default=env_int(
-            "TOKEN_DECIMALS",
-            18,
-        ),
+        default=os.getenv("TOKEN_DECIMALS") or 18,
     )
 
     parser.add_argument(
@@ -1985,6 +2061,9 @@ def configure_logging(
             f"Invalid log level: {level!r}"
         )
 
+    if numeric_level < logging.INFO:
+        logging.getLogger("urllib3.connectionpool").setLevel(logging.INFO)
+
     logging.basicConfig(
         level=numeric_level,
         format=(
@@ -1996,30 +2075,17 @@ def configure_logging(
     )
 
 
-def install_signal_handlers(
-    client: EtherscanClient,
-) -> None:
-    def handle_signal(
-        signum: int,
-        _frame: Optional[FrameType],
-    ) -> None:
-        LOGGER.warning(
-            "Received signal %s; stopping",
-            signum,
-        )
+def install_signal_handlers(client: EtherscanClient) -> dict[int, Any]:
+    if threading.current_thread() is not threading.main_thread():
+        return {}
 
-        client.stop()
+    def handle_signal(signum: int, _frame: Optional[FrameType]) -> None:
+        client._stop_event.request_signal_stop()
 
-    signal.signal(
-        signal.SIGINT,
-        handle_signal,
-    )
-
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(
-            signal.SIGTERM,
-            handle_signal,
-        )
+    previous: dict[int, Any] = {}
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous[signum] = signal.signal(signum, handle_signal)
+    return previous
 
 
 def open_output(
@@ -2038,17 +2104,16 @@ def open_output(
         exist_ok=True,
     )
 
-    temp_path = final_path.with_name(
-        f".{final_path.name}."
-        f"{os.getpid()}."
-        f"{time.monotonic_ns()}.part"
+    fd, filename = tempfile.mkstemp(
+        prefix=f".{final_path.name}.", suffix=".part", dir=final_path.parent
     )
-
-    stream = temp_path.open(
-        "x",
-        encoding="utf-8",
-        newline="\n",
-    )
+    temp_path = Path(filename)
+    try:
+        stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+    except BaseException:
+        os.close(fd)
+        temp_path.unlink(missing_ok=True)
+        raise
 
     return AtomicOutput(
         final_path=final_path,
@@ -2061,12 +2126,15 @@ def main(
     argv: Optional[Sequence[str]] = None,
 ) -> int:
     client: Optional[EtherscanClient] = None
+    previous_handlers: dict[int, Any] = {}
+    show_stats = False
 
     try:
         args = build_parser().parse_args(
             argv
         )
 
+        show_stats = args.stats
         configure_logging(
             args.log_level
         )
@@ -2133,9 +2201,7 @@ def main(
         client = EtherscanClient(config)
 
         with client:
-            install_signal_handlers(
-                client
-            )
+            previous_handlers = install_signal_handlers(client)
 
             if not args.skip_balance:
                 balance = client.get_balance()
@@ -2165,36 +2231,37 @@ def main(
                     ),
                 )
 
-                for record_count, record in enumerate(
-                    records,
-                    start=1,
-                ):
-                    if output_handle is not None:
-                        output_handle.stream.write(
-                            json.dumps(
-                                record,
-                                ensure_ascii=False,
-                                separators=(
-                                    ",",
-                                    ":",
-                                ),
-                            )
-                        )
-                        output_handle.stream.write(
-                            "\n"
-                        )
-
-                    if (
-                        record_count
-                        <= args.print_first
+                with closing(records):
+                    for record_count, record in enumerate(
+                        records,
+                        start=1,
                     ):
-                        print(
-                            json.dumps(
-                                record,
-                                ensure_ascii=False,
-                                indent=2,
+                        if output_handle is not None:
+                            output_handle.stream.write(
+                                json.dumps(
+                                    record,
+                                    ensure_ascii=False,
+                                    separators=(
+                                        ",",
+                                        ":",
+                                    ),
+                                )
                             )
-                        )
+                            output_handle.stream.write(
+                                "\n"
+                            )
+
+                        if (
+                            record_count
+                            <= args.print_first
+                        ):
+                            print(
+                                json.dumps(
+                                    record,
+                                    ensure_ascii=False,
+                                    indent=2,
+                                )
+                            )
 
                 # A signal can arrive after the last response but before
                 # commit. Never publish an interrupted export as complete.
@@ -2206,7 +2273,10 @@ def main(
 
             except BaseException:
                 if output_handle is not None:
-                    output_handle.abort()
+                    try:
+                        output_handle.abort()
+                    except Exception:
+                        LOGGER.warning("Failed to clean up temporary output", exc_info=True)
 
                 raise
 
@@ -2232,15 +2302,6 @@ def main(
                 LOGGER.info(
                     "Token balance: %s",
                     token_balance,
-                )
-
-            if args.stats:
-                LOGGER.info(
-                    "Statistics: %s",
-                    json.dumps(
-                        client.stats(),
-                        sort_keys=True,
-                    ),
                 )
 
         return 0
@@ -2281,10 +2342,14 @@ def main(
         return 2
 
     except Exception:
-        LOGGER.exception(
-            "Unexpected error"
-        )
+        details = traceback.format_exc()
+        LOGGER.error("Unexpected error:\n%s", client._redact(details) if client else details)
         return 1
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
+        if client is not None and show_stats:
+            LOGGER.info("Statistics: %s", json.dumps(client.stats(), sort_keys=True))
 
 
 if __name__ == "__main__":
