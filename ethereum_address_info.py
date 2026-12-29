@@ -167,7 +167,7 @@ class AtomicOutput:
     stream: TextIO
     _finished: bool = False
 
-    def commit(self) -> None:
+    def commit(self, stop_event: Optional[threading.Event] = None) -> None:
         if self._finished:
             return
 
@@ -175,6 +175,8 @@ class AtomicOutput:
         os.fsync(self.stream.fileno())
         self.stream.close()
 
+        if stop_event is not None and stop_event.is_set():
+            raise KeyboardInterrupt
         os.replace(self.temp_path, self.final_path)
         self._finished = True
 
@@ -286,7 +288,7 @@ class TokenBucketRateLimiter:
 
             self._blocked_until = max(
                 self._blocked_until,
-                now + delay,
+                min(now + delay, float.fromhex("0x1.fffffffffffffp+1023")),
             )
 
             # Drain accumulated burst capacity.
@@ -365,7 +367,7 @@ class CircuitBreaker:
                 "circuit_breaker_failures must be >= 1"
             )
 
-        if recovery_timeout <= 0:
+        if not math.isfinite(recovery_timeout) or recovery_timeout <= 0:
             raise EtherscanValidationError(
                 "circuit_breaker_recovery_sec must be > 0"
             )
@@ -449,7 +451,7 @@ class CircuitBreaker:
             self._probe_owner = None
             self._failures += 1
 
-            if self._failures >= self._failure_threshold:
+            if lease.probe or self._failures >= self._failure_threshold:
                 self._opened_at = time.monotonic()
                 self._generation += 1
 
@@ -983,8 +985,17 @@ class EtherscanClient:
 
     def _redact(self, message: str) -> str:
         """Avoid exposing API keys in HTTP/network errors and logs."""
-        key = self.config.api_key
-        for secret in sorted({key, quote(key, safe=""), quote_plus(key, safe="")}, key=len, reverse=True):
+        secrets = {self.config.api_key}
+        for proxy in (self.config.proxies or {}).values():
+            try:
+                password = urlparse(proxy).password
+            except (TypeError, ValueError):
+                continue
+            if password:
+                secrets.add(password)
+        variants = {variant for secret in secrets for variant in
+                    (secret, quote(secret, safe=""), quote_plus(secret, safe="")) if variant}
+        for secret in sorted(variants, key=len, reverse=True):
             message = message.replace(secret, "***")
         return message
 
@@ -1027,6 +1038,9 @@ class EtherscanClient:
 
         result = payload.get("result")
 
+        if status not in {"0", "1"}:
+            raise EtherscanRequestError("API response has missing or invalid status")
+
         if status == "1":
             if "result" not in payload or result is None:
                 raise EtherscanRequestError("Successful API response is missing its result")
@@ -1042,9 +1056,11 @@ class EtherscanClient:
         ):
             return True, None
 
-        if any(
-            marker in combined
-            for marker in EMPTY_RESULT_MARKERS
+        if (
+            any(marker in message.strip().lower() for marker in EMPTY_RESULT_MARKERS)
+            and (result == [] or result is None or result == "")
+        ) or (
+            isinstance(result, str) and result.strip().lower() in EMPTY_RESULT_MARKERS
         ):
             self._inc_stat("empty_results")
             return False, []
@@ -1088,7 +1104,7 @@ class EtherscanClient:
 
             # Retry-After is a server-specified minimum, not an exponential
             # backoff suggestion. Do not cap it at max_backoff.
-            return retry_after + random.uniform(0.0, jitter)
+            return min(retry_after + random.uniform(0.0, jitter), float.fromhex("0x1.fffffffffffffp+1023"))
 
         try:
             base = min(
@@ -1340,10 +1356,12 @@ class EtherscanClient:
                 "non-object items"
             )
 
-        return cast(
-            list[dict[str, Any]],
-            result,
-        )
+        if len(result) > page_size:
+            raise EtherscanResponseError(
+                f"{action} returned more records than the requested page size"
+            )
+
+        return cast(list[dict[str, Any]], result)
 
     def iter_account_records(
         self,
@@ -2241,6 +2259,7 @@ def main(
                                 json.dumps(
                                     record,
                                     ensure_ascii=False,
+                                    allow_nan=False,
                                     separators=(
                                         ",",
                                         ":",
@@ -2269,7 +2288,7 @@ def main(
                     raise KeyboardInterrupt
 
                 if output_handle is not None:
-                    output_handle.commit()
+                    output_handle.commit(client._stop_event)
 
             except BaseException:
                 if output_handle is not None:
